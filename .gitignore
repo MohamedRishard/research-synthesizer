@@ -1,0 +1,15 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Google Cloud Service Account JSON credentials
+*.json.key
+*service-account*.json
+credentials.json
+
+# Local n8n / Node artifacts
+.n8n/
+node_modules/
+*.sqlite
+*.log
