@@ -1,0 +1,434 @@
+{
+  "name": "Research Synthesizer",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 8
+            }
+          ]
+        }
+      },
+      "id": "b1a2c3d4-0001-4000-8000-000000000001",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "resource": "sheet",
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "processed_urls",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "b1a2c3d4-0002-4000-8000-000000000002",
+      "name": "Get Processed URLs",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        260,
+        0
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [\n  { json: { feed_url: 'https://hnrss.org/frontpage?points=100' } },\n  { json: { feed_url: 'https://rss.arxiv.org/rss/cs.AI' } },\n  { json: { feed_url: 'https://blog.cloudflare.com/rss/' } },\n];\n"
+      },
+      "id": "b1a2c3d4-0003-4000-8000-000000000003",
+      "name": "Feed List",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.feed_url }}",
+        "options": {}
+      },
+      "id": "b1a2c3d4-0004-4000-8000-000000000004",
+      "name": "Fetch RSS Feeds",
+      "type": "n8n-nodes-base.rssFeedRead",
+      "typeVersion": 1.1,
+      "position": [
+        500,
+        220
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "append"
+      },
+      "id": "b1a2c3d4-0005-4000-8000-000000000005",
+      "name": "Merge",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        740,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/**\n * Phase 2 — n8n Code Node: Data Cleaning, URL Canonicalization & Deduplication\n *\n * Mode in n8n Code Node: \"Run Once for All Items\"\n *\n * Expected upstream nodes (connected via a Merge node in \"Append\" mode):\n *   1. \"Get Processed URLs\" (Google Sheets -> Get row(s), Always Output Data = true)\n *   2. \"Fetch RSS Feeds\"    (RSS Feed Read node)\n *\n * Output:\n *   Single bundle item:\n *   {\n *     hasNewArticles: boolean,\n *     count: number,\n *     stats: { fetched: number, skippedDuplicate: number, skippedOld: number, capped: number },\n *     generatedAt: string (ISO),\n *     articles: Array<{\n *       canonical_url: string,\n *       original_url: string,\n *       title: string,\n *       source: string,\n *       published_at: string,\n *       summary: string\n *     }>\n *   }\n */\n\nconst MAX_AGE_DAYS = 7;\nconst MAX_ARTICLES_PER_DIGEST = 15;\nconst MAX_SUMMARY_CHARS = 1200;\n\nconst TRACKING_PARAMS = new Set([\n  'utm_source',\n  'utm_medium',\n  'utm_campaign',\n  'utm_term',\n  'utm_content',\n  'utm_id',\n  'ref',\n  'ref_src',\n  'source',\n  'fbclid',\n  'gclid',\n  'mc_cid',\n  'mc_eid',\n  'yclid',\n  '_hsenc',\n  '_hsmi',\n]);\n\n/**\n * Normalize a URL so tracking parameters, fragments, or trailing slashes\n * do not defeat duplicate detection.\n */\nfunction canonicalizeUrl(rawUrl) {\n  if (!rawUrl || typeof rawUrl !== 'string') return '';\n  const trimmed = rawUrl.trim();\n  if (!trimmed) return '';\n\n  try {\n    const parsed = new URL(trimmed);\n    parsed.protocol = parsed.protocol.toLowerCase();\n    parsed.hostname = parsed.hostname.toLowerCase();\n    parsed.hash = '';\n\n    for (const key of [...parsed.searchParams.keys()]) {\n      if (TRACKING_PARAMS.has(key.toLowerCase())) {\n        parsed.searchParams.delete(key);\n      }\n    }\n\n    // Sort remaining query parameters deterministically (keeps ?id=123 etc.)\n    const sortedParams = [...parsed.searchParams.entries()].sort((a, b) =>\n      a[0].localeCompare(b[0]) || a[1].localeCompare(b[1])\n    );\n    parsed.search = '';\n    for (const [k, v] of sortedParams) {\n      parsed.searchParams.append(k, v);\n    }\n\n    // Strip trailing slash on non-root paths\n    if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {\n      parsed.pathname = parsed.pathname.slice(0, -1);\n    }\n\n    return parsed.toString();\n  } catch {\n    return trimmed;\n  }\n}\n\n/**\n * Strip HTML tags/scripts/styles, decode common entities, and truncate cleanly.\n */\nfunction cleanText(raw, maxChars = MAX_SUMMARY_CHARS) {\n  if (!raw || typeof raw !== 'string') return '';\n\n  let text = raw\n    .replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')\n    .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/&nbsp;/gi, ' ')\n    .replace(/&amp;/gi, '&')\n    .replace(/&lt;/gi, '<')\n    .replace(/&gt;/gi, '>')\n    .replace(/&quot;/gi, '\"')\n    .replace(/&#39;|&apos;/gi, \"'\")\n    .replace(/&#(\\d+);/g, (_, code) => {\n      const cp = Number(code);\n      return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';\n    })\n    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {\n      const cp = parseInt(hex, 16);\n      return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';\n    })\n    .replace(/\\s+/g, ' ')\n    .trim();\n\n  if (text.length <= maxChars) return text;\n\n  const sliced = text.slice(0, maxChars);\n  const lastSpace = sliced.lastIndexOf(' ');\n  return (lastSpace > maxChars * 0.7 ? sliced.slice(0, lastSpace) : sliced) + '...';\n}\n\n/**\n * Infer a clean human-readable source name from explicit source metadata or hostname.\n */\nfunction extractSource(itemJson, canonicalUrl) {\n  if (\n    itemJson.source &&\n    typeof itemJson.source === 'string' &&\n    itemJson.source.trim().toLowerCase() !== 'unknown'\n  ) {\n    return itemJson.source.trim();\n  }\n  try {\n    return new URL(canonicalUrl).hostname.replace(/^www\\./, '');\n  } catch {\n    return 'Unknown';\n  }\n}\n\nfunction safeReadNodeItems(nodeName) {\n  try {\n    return $(nodeName).all() || [];\n  } catch {\n    return [];\n  }\n}\n\n// 1. Build O(1) lookup set of already-processed URLs from Google Sheets\nconst sheetItems = safeReadNodeItems('Get Processed URLs');\nconst seenUrls = new Set();\n\nfor (const item of sheetItems) {\n  const row = item.json || {};\n  const existing = canonicalizeUrl(row.canonical_url || row.original_url || row.url || '');\n  if (existing) {\n    seenUrls.add(existing);\n  }\n}\n\n// 2. Read incoming RSS items and filter/clean/deduplicate\nconst rssItems = safeReadNodeItems('Fetch RSS Feeds');\nconst cutoffMs = Date.now() - MAX_AGE_DAYS * 24 * 60 * 60 * 1000;\n\nlet skippedDuplicate = 0;\nlet skippedOld = 0;\nconst candidates = [];\n\nfor (const item of rssItems) {\n  const data = item.json || {};\n  const originalUrl = (data.link || data.url || data.guid || '').trim();\n  const canonicalUrl = canonicalizeUrl(originalUrl);\n\n  if (!canonicalUrl || !canonicalUrl.startsWith('http')) {\n    continue;\n  }\n\n  if (seenUrls.has(canonicalUrl)) {\n    skippedDuplicate += 1;\n    continue;\n  }\n\n  const rawDate = data.isoDate || data.pubDate || data.published || '';\n  const parsedMs = rawDate ? Date.parse(rawDate) : NaN;\n  if (!Number.isNaN(parsedMs) && parsedMs < cutoffMs) {\n    skippedOld += 1;\n    continue;\n  }\n\n  // Mark seen immediately to also deduplicate across multiple feeds in this same run\n  seenUrls.add(canonicalUrl);\n\n  const title = cleanText(data.title || 'Untitled Article', 240);\n  const rawBody = data.contentSnippet || data['content:encodedSnippet'] || data.content || data.summary || data.description || '';\n  const summary = cleanText(rawBody, MAX_SUMMARY_CHARS);\n\n  candidates.push({\n    canonical_url: canonicalUrl,\n    original_url: originalUrl,\n    title,\n    source: extractSource(data, canonicalUrl),\n    published_at: !Number.isNaN(parsedMs) ? new Date(parsedMs).toISOString() : new Date().toISOString(),\n    summary,\n  });\n}\n\n// 3. Sort newest-first and cap batch size for Gemini free-tier & 512 MB RAM safety\ncandidates.sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at));\n\nconst articles = candidates.slice(0, MAX_ARTICLES_PER_DIGEST);\nconst capped = Math.max(0, candidates.length - articles.length);\n\nreturn [\n  {\n    json: {\n      hasNewArticles: articles.length > 0,\n      count: articles.length,\n      generatedAt: new Date().toISOString(),\n      stats: {\n        fetched: rssItems.length,\n        skippedDuplicate,\n        skippedOld,\n        capped,\n      },\n      articles,\n    },\n  },\n];\n"
+      },
+      "id": "b1a2c3d4-0006-4000-8000-000000000006",
+      "name": "Clean & Deduplicate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        980,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "has-new-articles-cond",
+              "leftValue": "={{ $json.hasNewArticles }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b1a2c3d4-0007-4000-8000-000000000007",
+      "name": "Has New Articles?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1220,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/**\n * Phase 3 (Part 1) — n8n Code Node: Build Gemini 2.5 Flash Request Payload\n *\n * Mode in n8n Code Node: \"Run Once for All Items\"\n *\n * Expected upstream node:\n *   \"Has New Articles?\" (IF node -> True branch, passing Clean & Deduplicate bundle)\n *\n * Output:\n *   {\n *     generatedAt,\n *     count,\n *     stats,\n *     articles,\n *     geminiPayload: { ... }\n *   }\n */\n\nconst bundle = $input.first().json || {};\nconst articles = Array.isArray(bundle.articles) ? bundle.articles : [];\n\nif (articles.length === 0) {\n  throw new Error('Build Gemini Request received 0 articles.');\n}\n\nconst formattedArticles = articles\n  .map((a, idx) => {\n    return [\n      `[${idx + 1}] Title: ${a.title}`,\n      `Source: ${a.source}`,\n      `Published: ${a.published_at}`,\n      `URL: ${a.canonical_url}`,\n      `Excerpt: ${a.summary || '(No excerpt provided in feed)'}`,\n    ].join('\\n');\n  })\n  .join('\\n\\n---\\n\\n');\n\nconst systemPrompt = [\n  'You are a Principal Software & AI Research Engineer writing a concise daily technical briefing.',\n  'Analyze ONLY the provided articles. Do not invent facts, benchmarks, or URLs not present in the input.',\n  'Group related developments into crisp themes, extract concrete engineering details (architecture, protocols, trade-offs, performance claims), and explain why practitioners should care.',\n  'Preserve each article URL verbatim from the input.',\n].join(' ');\n\nconst userPrompt = [\n  `Synthesize these ${articles.length} technical/research items into a structured daily briefing.`,\n  'Return strictly valid JSON matching the requested schema.',\n  '',\n  formattedArticles,\n].join('\\n');\n\nconst geminiPayload = {\n  systemInstruction: {\n    parts: [{ text: systemPrompt }],\n  },\n  contents: [\n    {\n      role: 'user',\n      parts: [{ text: userPrompt }],\n    },\n  ],\n  generationConfig: {\n    temperature: 0.2,\n    maxOutputTokens: 8192,\n    thinkingConfig: {\n      thinkingLevel: 'low',\n    },\n    responseMimeType: 'application/json',\n    responseSchema: {\n      type: 'OBJECT',\n      properties: {\n        digest_title: {\n          type: 'STRING',\n          description: 'Punchy, informative subject title for today briefing (max 80 chars).',\n        },\n        executive_tldr: {\n          type: 'STRING',\n          description: '2-4 sentence high-signal executive summary synthesizing key cross-article takeaways.',\n        },\n        themes: {\n          type: 'ARRAY',\n          description: '2-4 overarching technical themes spotted across the articles.',\n          items: {\n            type: 'OBJECT',\n            properties: {\n              theme_name: { type: 'STRING' },\n              theme_summary: { type: 'STRING' },\n            },\n            required: ['theme_name', 'theme_summary'],\n          },\n        },\n        items: {\n          type: 'ARRAY',\n          description: 'Structured synthesis for each relevant article.',\n          items: {\n            type: 'OBJECT',\n            properties: {\n              title: { type: 'STRING' },\n              url: { type: 'STRING' },\n              source: { type: 'STRING' },\n              category: {\n                type: 'STRING',\n                enum: ['AI & ML', 'Systems & Infra', 'Security', 'DevTools & Web', 'Research', 'Engineering'],\n              },\n              key_takeaway: {\n                type: 'STRING',\n                description: '1-2 sentence core contribution or finding.',\n              },\n              technical_detail: {\n                type: 'STRING',\n                description: '1-2 sentences on architecture, method, or concrete technical nuance.',\n              },\n              why_it_matters: {\n                type: 'STRING',\n                description: '1 concise sentence on practical impact for engineers.',\n              },\n            },\n            required: ['title', 'url', 'source', 'category', 'key_takeaway', 'technical_detail', 'why_it_matters'],\n          },\n        },\n      },\n      required: ['digest_title', 'executive_tldr', 'themes', 'items'],\n    },\n  },\n};\n\nreturn [\n  {\n    json: {\n      generatedAt: bundle.generatedAt || new Date().toISOString(),\n      count: articles.length,\n      stats: bundle.stats || {},\n      articles,\n      geminiPayload,\n    },\n  },\n];\n"
+      },
+      "id": "b1a2c3d4-0008-4000-8000-000000000008",
+      "name": "Build Gemini Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1460,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.geminiPayload) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "b1a2c3d4-0009-4000-8000-000000000009",
+      "name": "Gemini 3.5 Flash-Lite",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1700,
+        40
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/**\n * Phase 3 (Part 2) — n8n Code Node: Parse & Validate Gemini Synthesis Response\n *\n * Mode in n8n Code Node: \"Run Once for All Items\"\n *\n * Expected upstream nodes:\n *   - Immediate input: \"Gemini 2.5 Flash\" (HTTP Request response)\n *   - Earlier node:    \"Clean & Deduplicate\" (original deduplicated articles & stats)\n *\n * Output:\n *   {\n *     generatedAt,\n *     stats,\n *     usageMetadata,\n *     digest: { digest_title, executive_tldr, themes, items },\n *     articles\n *   }\n */\n\nconst response = $input.first().json || {};\n\nif (response.error) {\n  throw new Error(`Gemini API Error (${response.error.code || 'unknown'}): ${response.error.message || JSON.stringify(response.error)}`);\n}\n\nconst candidate = Array.isArray(response.candidates) ? response.candidates[0] : null;\nconst parts = candidate && candidate.content && Array.isArray(candidate.content.parts)\n  ? candidate.content.parts\n  : [];\n\n// Exclude internal thought parts if present, concatenate final output text parts\nconst rawText = parts\n  .filter((p) => !p.thought && typeof p.text === 'string')\n  .map((p) => p.text)\n  .join('')\n  .trim();\n\nif (!rawText) {\n  const finishReason = candidate ? candidate.finishReason : 'NO_CANDIDATE';\n  throw new Error(`Gemini returned empty output (finishReason=${finishReason}).`);\n}\n\n// Strip accidental markdown code fences if present\nconst cleanedJson = rawText\n  .replace(/^```(?:json)?\\s*/i, '')\n  .replace(/\\s*```$/i, '')\n  .trim();\n\nlet digest;\ntry {\n  digest = JSON.parse(cleanedJson);\n} catch (err) {\n  throw new Error(`Failed to parse Gemini JSON output: ${err.message}. Raw snippet: ${cleanedJson.slice(0, 300)}`);\n}\n\n// Retrieve original bundle for URL validation & Phase 4 Google Sheets logging\nlet bundle = {};\ntry {\n  bundle = $('Clean & Deduplicate').first().json || {};\n} catch {\n  bundle = {};\n}\n\nconst articles = Array.isArray(bundle.articles) ? bundle.articles : [];\nconst validUrls = new Set(articles.map((a) => a.canonical_url));\n\nconst normalizedItems = (Array.isArray(digest.items) ? digest.items : []).map((item, idx) => {\n  const fallback = articles[idx] || {};\n  const url = validUrls.has(item.url) ? item.url : (fallback.canonical_url || item.url || '');\n  return {\n    title: String(item.title || fallback.title || 'Untitled').trim(),\n    url: String(url).trim(),\n    source: String(item.source || fallback.source || 'Unknown').trim(),\n    category: String(item.category || 'Engineering').trim(),\n    key_takeaway: String(item.key_takeaway || '').trim(),\n    technical_detail: String(item.technical_detail || '').trim(),\n    why_it_matters: String(item.why_it_matters || '').trim(),\n  };\n});\n\nreturn [\n  {\n    json: {\n      generatedAt: bundle.generatedAt || new Date().toISOString(),\n      stats: bundle.stats || {},\n      usageMetadata: response.usageMetadata || {},\n      digest: {\n        digest_title: String(digest.digest_title || 'Daily Research & Technical Briefing').trim(),\n        executive_tldr: String(digest.executive_tldr || '').trim(),\n        themes: Array.isArray(digest.themes) ? digest.themes : [],\n        items: normalizedItems,\n      },\n      articles,\n    },\n  },\n];\n"
+      },
+      "id": "b1a2c3d4-0010-4000-8000-000000000010",
+      "name": "Parse Gemini Synthesis",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1940,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/**\n * Phase 4 (Part 1) — n8n Code Node: Format Structured Synthesis into Responsive HTML Email\n *\n * Mode in n8n Code Node: \"Run Once for All Items\"\n *\n * Expected upstream node:\n *   \"Parse Gemini Synthesis\"\n *\n * Output:\n *   {\n *     subject: string,\n *     html: string,\n *     text: string,\n *     generatedAt: string\n *   }\n */\n\nconst payload = $input.first().json || {};\nconst digest = payload.digest || {};\nconst stats = payload.stats || {};\nconst usage = payload.usageMetadata || {};\nconst generatedAt = payload.generatedAt || new Date().toISOString();\n\nconst digestTitle = String(digest.digest_title || 'Daily Research & Technical Briefing').trim();\nconst executiveTldr = String(digest.executive_tldr || '').trim();\nconst themes = Array.isArray(digest.themes) ? digest.themes : [];\nconst items = Array.isArray(digest.items) ? digest.items : [];\n\nfunction escapeHtml(value) {\n  return String(value ?? '')\n    .replace(/&/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;')\n    .replace(/\"/g, '&quot;')\n    .replace(/'/g, '&#39;');\n}\n\nfunction safeUrl(raw) {\n  const str = String(raw || '').trim();\n  if (/^https?:\\/\\//i.test(str)) {\n    return escapeHtml(str);\n  }\n  return '#';\n}\n\nconst CATEGORY_COLORS = {\n  'AI & ML': { bg: '#ede9fe', fg: '#5b21b6' },\n  'Systems & Infra': { bg: '#dbeafe', fg: '#1e40af' },\n  Security: { bg: '#fee2e2', fg: '#991b1b' },\n  'DevTools & Web': { bg: '#d1fae5', fg: '#065f46' },\n  Research: { bg: '#fef3c7', fg: '#92400e' },\n  Engineering: { bg: '#e2e8f0', fg: '#334155' },\n};\n\nfunction badgeStyle(category) {\n  const palette = CATEGORY_COLORS[category] || CATEGORY_COLORS.Engineering;\n  return `display:inline-block;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:0.3px;background-color:${palette.bg};color:${palette.fg};`;\n}\n\nconst dateLabel = generatedAt.slice(0, 10);\nconst fetchedCount = Number(stats.fetched || items.length);\n\nconst themesHtml = themes.length\n  ? `\n    <tr>\n      <td style=\"padding:0 28px 20px 28px;\">\n        <h2 style=\"margin:0 0 12px 0;font-size:15px;font-weight:700;color:#0f172a;text-transform:uppercase;letter-spacing:0.6px;\">Key Themes</h2>\n        ${themes\n          .map(\n            (t) => `\n          <div style=\"margin-bottom:10px;padding:12px 14px;background-color:#f8fafc;border-left:3px solid #3b82f6;border-radius:4px;\">\n            <div style=\"font-size:14px;font-weight:700;color:#0f172a;margin-bottom:4px;\">${escapeHtml(t.theme_name)}</div>\n            <div style=\"font-size:13px;line-height:1.55;color:#334155;\">${escapeHtml(t.theme_summary)}</div>\n          </div>`\n          )\n          .join('')}\n      </td>\n    </tr>`\n  : '';\n\nconst itemsHtml = items\n  .map(\n    (item) => `\n    <div style=\"margin-bottom:16px;padding:18px;border:1px solid #e2e8f0;border-radius:8px;background-color:#ffffff;\">\n      <div style=\"margin-bottom:8px;\">\n        <span style=\"${badgeStyle(item.category)}\">${escapeHtml(item.category)}</span>\n        <span style=\"font-size:12px;color:#64748b;margin-left:8px;\">${escapeHtml(item.source)}</span>\n      </div>\n      <h3 style=\"margin:0 0 10px 0;font-size:16px;line-height:1.4;font-weight:700;\">\n        <a href=\"${safeUrl(item.url)}\" style=\"color:#0f172a;text-decoration:none;\">${escapeHtml(item.title)}</a>\n      </h3>\n      <p style=\"margin:0 0 8px 0;font-size:14px;line-height:1.55;color:#1e293b;\">\n        <strong>Takeaway:</strong> ${escapeHtml(item.key_takeaway)}\n      </p>\n      <p style=\"margin:0 0 8px 0;font-size:13px;line-height:1.55;color:#475569;\">\n        <strong>Technical Detail:</strong> ${escapeHtml(item.technical_detail)}\n      </p>\n      <p style=\"margin:0 0 12px 0;font-size:13px;line-height:1.55;color:#334155;\">\n        <strong>Why It Matters:</strong> ${escapeHtml(item.why_it_matters)}\n      </p>\n      <a href=\"${safeUrl(item.url)}\" style=\"font-size:13px;font-weight:600;color:#2563eb;text-decoration:none;\">Read original &rarr;</a>\n    </div>`\n  )\n  .join('');\n\nconst html = `<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\" />\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n  <title>${escapeHtml(digestTitle)}</title>\n</head>\n<body style=\"margin:0;padding:0;background-color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;\">\n  <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"background-color:#f1f5f9;padding:24px 12px;\">\n    <tr>\n      <td align=\"center\">\n        <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"max-width:640px;background-color:#ffffff;border-radius:10px;overflow:hidden;border:1px solid #e2e8f0;\">\n          <tr>\n            <td style=\"background-color:#0f172a;padding:26px 28px;\">\n              <div style=\"font-size:11px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:#93c5fd;margin-bottom:6px;\">\n                Automated Research &amp; Technical Briefing &bull; ${escapeHtml(dateLabel)}\n              </div>\n              <h1 style=\"margin:0 0 10px 0;font-size:21px;line-height:1.3;font-weight:700;color:#ffffff;\">\n                ${escapeHtml(digestTitle)}\n              </h1>\n              <div style=\"font-size:12px;color:#cbd5e1;\">\n                ${items.length} highlights synthesized from ${fetchedCount} fetched items\n              </div>\n            </td>\n          </tr>\n          <tr>\n            <td style=\"padding:24px 28px 20px 28px;\">\n              <div style=\"padding:16px;background-color:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;\">\n                <div style=\"font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:#1d4ed8;margin-bottom:6px;\">Executive TL;DR</div>\n                <p style=\"margin:0;font-size:14px;line-height:1.6;color:#1e293b;\">${escapeHtml(executiveTldr)}</p>\n              </div>\n            </td>\n          </tr>\n          ${themesHtml}\n          <tr>\n            <td style=\"padding:0 28px 16px 28px;\">\n              <h2 style=\"margin:0 0 14px 0;font-size:15px;font-weight:700;color:#0f172a;text-transform:uppercase;letter-spacing:0.6px;\">Technical Deep-Dives</h2>\n              ${itemsHtml}\n            </td>\n          </tr>\n          <tr>\n            <td style=\"padding:16px 28px;background-color:#f8fafc;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b;line-height:1.5;\">\n              Generated via n8n + Gemini 3.5 Flash-Lite (${Number(usage.totalTokenCount || 0)} tokens) &bull; Deduplicated in Google Sheets &bull; Delivered by Resend\n            </td>\n          </tr>\n        </table>\n      </td>\n    </tr>\n  </table>\n</body>\n</html>`;\n\nconst text = [\n  `${digestTitle} (${dateLabel})`,\n  '='.repeat(60),\n  '',\n  'EXECUTIVE TL;DR',\n  executiveTldr,\n  '',\n  ...(themes.length\n    ? ['KEY THEMES', ...themes.map((t) => `- ${t.theme_name}: ${t.theme_summary}`), '']\n    : []),\n  'TECHNICAL DEEP-DIVES',\n  ...items.flatMap((item, idx) => [\n    '',\n    `${idx + 1}. [${item.category}] ${item.title} (${item.source})`,\n    `   Takeaway: ${item.key_takeaway}`,\n    `   Detail: ${item.technical_detail}`,\n    `   Why it matters: ${item.why_it_matters}`,\n    `   Link: ${item.url}`,\n  ]),\n].join('\\n');\n\nreturn [\n  {\n    json: {\n      subject: `[Tech Briefing] ${digestTitle}`.slice(0, 120),\n      html,\n      text,\n      generatedAt,\n    },\n  },\n];\n"
+      },
+      "id": "b1a2c3d4-0011-4000-8000-000000000011",
+      "name": "Format Email HTML",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2180,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.resend.com/emails",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ from: 'Research Synthesizer <onboarding@resend.dev>', to: ['YOUR_RESEND_EMAIL@example.com'], subject: $json.subject, html: $json.html, text: $json.text }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "b1a2c3d4-0012-4000-8000-000000000012",
+      "name": "Send Email via Resend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2420,
+        40
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/**\n * Phase 4 (Part 2) — n8n Code Node: Prepare Processed URL Rows for Google Sheets\n *\n * Mode in n8n Code Node: \"Run Once for All Items\"\n *\n * Runs AFTER \"Send Email via Resend\" succeeds so failed deliveries do not mark\n * articles as already sent.\n *\n * Reads original deduplicated batch from \"Clean & Deduplicate\" and outputs one\n * item per article matching the `processed_urls` sheet headers (A1:G1):\n *   canonical_url | original_url | title | source | published_at | processed_at | status\n */\n\nconst resendResult = $input.first().json || {};\nconst emailId = resendResult.id || 'unknown';\n\nconst bundle = $('Clean & Deduplicate').first().json || {};\nconst articles = Array.isArray(bundle.articles) ? bundle.articles : [];\nconst processedAt = new Date().toISOString();\n\nreturn articles.map((article) => ({\n  json: {\n    canonical_url: article.canonical_url,\n    original_url: article.original_url,\n    title: article.title,\n    source: article.source,\n    published_at: article.published_at,\n    processed_at: processedAt,\n    status: `sent:${emailId}`,\n  },\n}));\n"
+      },
+      "id": "b1a2c3d4-0013-4000-8000-000000000013",
+      "name": "Prepare Sheet Rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2660,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "resource": "sheet",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "processed_urls",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {}
+        },
+        "options": {}
+      },
+      "id": "b1a2c3d4-0014-4000-8000-000000000014",
+      "name": "Log Processed URLs",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        2900,
+        40
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Get Processed URLs",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Feed List",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Processed URLs": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Feed List": {
+      "main": [
+        [
+          {
+            "node": "Fetch RSS Feeds",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch RSS Feeds": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "Clean & Deduplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clean & Deduplicate": {
+      "main": [
+        [
+          {
+            "node": "Has New Articles?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has New Articles?": {
+      "main": [
+        [
+          {
+            "node": "Build Gemini Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Gemini Request": {
+      "main": [
+        [
+          {
+            "node": "Gemini 3.5 Flash-Lite",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini 3.5 Flash-Lite": {
+      "main": [
+        [
+          {
+            "node": "Parse Gemini Synthesis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Gemini Synthesis": {
+      "main": [
+        [
+          {
+            "node": "Format Email HTML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Email HTML": {
+      "main": [
+        [
+          {
+            "node": "Send Email via Resend",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Email via Resend": {
+      "main": [
+        [
+          {
+            "node": "Prepare Sheet Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Sheet Rows": {
+      "main": [
+        [
+          {
+            "node": "Log Processed URLs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
